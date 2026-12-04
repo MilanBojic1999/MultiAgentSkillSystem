@@ -176,3 +176,44 @@ def test_bind_tools_reaches_every_provider(fresh_llm_cache, monkeypatch):
     assert len(bound.fallbacks) == 1
     for provider in (bound.runnable, *bound.fallbacks):
         assert provider.kwargs["tools"][0]["function"]["name"] == "lookup"
+
+
+def _monitors(client):
+    from llm_factory import _monitor_of
+
+    return [_monitor_of(provider) for provider in (client.runnable, *client.fallbacks)]
+
+
+def test_backups_get_the_default_cooldown(fresh_llm_cache, monkeypatch):
+    from llm_factory import DEFAULT_FAILOVER_COOLDOWN, create_llm
+
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model")
+
+    assert [m.cooldown_seconds for m in _monitors(create_llm())] == [DEFAULT_FAILOVER_COOLDOWN] * 2
+
+
+@pytest.mark.parametrize("raw, expected", [("15", 15.0), ("0", 0.0), ("-5", 0.0)])
+def test_cooldown_comes_from_the_env(fresh_llm_cache, monkeypatch, raw, expected):
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_FAILOVER_COOLDOWN", raw)
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model")
+
+    assert [m.cooldown_seconds for m in _monitors(create_llm())] == [expected] * 2
+
+
+def test_non_numeric_cooldown_raises_naming_it(fresh_llm_cache, monkeypatch):
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_FAILOVER_COOLDOWN", "a minute")
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model")
+
+    with pytest.raises(EnvironmentError, match="LLM_FAILOVER_COOLDOWN"):
+        create_llm()
+
+
+def test_lone_client_never_enters_cooldown(fresh_llm_cache):
+    # Without backups there is nothing to skip to.
+    from llm_factory import _monitor_of, create_llm
+
+    assert _monitor_of(create_llm()).cooldown_seconds == 0.0

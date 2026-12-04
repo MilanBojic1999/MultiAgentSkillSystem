@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO_ROOT))  # redundant after `pip install -e .`, harmle
 
 import pytest  # noqa: E402
 
-_CLIENT_TUNING_VARS = frozenset({"LLM_TIMEOUT", "LLM_MAX_RETRIES"})
+_CLIENT_TUNING_VARS = frozenset({"LLM_TIMEOUT", "LLM_MAX_RETRIES", "LLM_FAILOVER_COOLDOWN"})
 
 
 @pytest.fixture(autouse=True)
@@ -39,10 +39,18 @@ def _no_backup_llm_env(monkeypatch):
     from a real ``.env`` would otherwise reach ``create_llm`` and an accidental
     call to the port-9 dummy above would fail over to a real, paid provider.
     Tests that need backups set them with ``monkeypatch.setenv``.
+
+    Provider cooldowns are process-wide state, so they are reset around every
+    test too: a primary failed by one test must not be skipped in the next.
     """
+    from llm_factory import reset_provider_cooldowns
+
     for name in list(os.environ):
         if name.startswith("LLM_FALLBACK_") or name in _CLIENT_TUNING_VARS:
             monkeypatch.delenv(name)
+    reset_provider_cooldowns()
+    yield
+    reset_provider_cooldowns()
 
 
 @pytest.fixture()

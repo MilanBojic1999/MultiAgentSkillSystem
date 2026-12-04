@@ -177,12 +177,17 @@ LLM_TIMEOUT=120
 LLM_MAX_RETRIES=1
 ```
 
-- **What triggers a switch**: any API error from a provider, meaning a connection failure, a timeout, a 429, a 5xx, or a 4xx such as 402 (out of balance) or 401 (bad key). Other errors are not provider failures and propagate as before, for example the tool-budget guard or a bug in a tool.
+- **What triggers a switch**: any API error from a provider, meaning a connection failure, a timeout, a 429, a 5xx, or a 4xx such as 402 (out of balance) or 401 (bad key). A 200 that is not a chat completion also counts. That covers a web page (usually a base URL missing `/v1`), an empty stream, or an `error` in the body. The error message names the URL. Other errors are not provider failures and propagate as before, for example the tool-budget guard or a bug in a tool.
 - **Order**: backups are tried in numeric order. Gaps in the numbering are fine. To park a backup, comment out its `_URL` and `_MODEL`.
-- **Per call**: every call tries the primary first, and there is no sticky switch-over. While the primary is down, each call waits up to `LLM_TIMEOUT × (LLM_MAX_RETRIES + 1)` before it moves on.
+- **Cooldown**: a provider that fails is skipped for `LLM_FAILOVER_COOLDOWN` seconds (default 60; `0` turns this off), so calls go straight to the next provider without sending it a request.
+  - The cooldown is shared by the whole process: every run and every agent in the API server, or the one run of a CLI invocation. It is kept in memory, so a restart clears it.
+  - Once it expires, the next call tries the provider again. If that succeeds, the provider is back in use; if not, a new cooldown starts.
+  - The last provider in the chain is never skipped.
+  - A 400 (e.g. context too long) still goes to the backup for that call, but starts no cooldown, because it is usually about the request rather than the provider.
+  - The first failing call still costs up to `LLM_TIMEOUT × (LLM_MAX_RETRIES + 1)` before the switch.
 - **Settings**: a backup reuses the calling agent's `temperature`, `max_tokens` and streaming mode. An agent's `llm` block (`model`/`url`/`api_key_env`) only replaces the primary, and the same backups apply to every agent.
 - **Compatibility**: backups must be OpenAI-compatible. Tool calling has to work on them for the agents that use tools. DeepSeek's `reasoning_content` streaming patch applies to every provider.
-- **Logs**: `llm_client_built` lists the chain. `llm_provider_error` records which provider failed and why. `llm_fallback_used` records which backup took the call. If the writer was already streaming when it switched, the stream sends `<answer_restart>` and starts the answer again.
+- **Logs**: `llm_client_built` lists the chain. `llm_provider_error` records which provider failed and why. `llm_provider_cooldown` records when a provider starts being skipped. `llm_fallback_used` records which backup took the call. If the writer was already streaming when it switched, the stream sends `<answer_restart>` and starts the answer again.
 
 ### 4. Run
 
@@ -785,6 +790,7 @@ The API uses Pydantic models for request/response validation and includes CORS m
 | `LLM_FALLBACK_<n>_URL` / `_MODEL` / `_KEY` | Backup OpenAI-compatible providers, tried in order of `<n>` when the primary fails with an API error (`_KEY` optional) | (none) |
 | `LLM_TIMEOUT` | Per-request timeout in seconds, applied to every provider | (SDK default) |
 | `LLM_MAX_RETRIES` | SDK retries per provider before a backup is tried | (SDK default) |
+| `LLM_FAILOVER_COOLDOWN` | Seconds a failed provider is skipped, process-wide (`0` = always try the primary first) | `60` |
 | `CONFIG_PATH` | Path to the unified agent config JSON | `agents/agent_config.json` |
 | `YOTTA_API_KEY` | Bearer token for the yotta answer engine (`Bearer ` prefix optional) | (required for yotta) |
 | `YOTTA_API_URL` | Yotta answer-engine endpoint | `http://216.151.16.11:5155/api/question/answer-engine` |

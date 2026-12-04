@@ -14,6 +14,7 @@ Every backup must be OpenAI-compatible. With no ``LLM_FALLBACK_*`` vars set,
 
 import os
 import re
+import time
 from functools import lru_cache
 from typing import Any, AsyncIterator, Callable, Iterator, NamedTuple, Optional, Sequence
 
@@ -22,6 +23,7 @@ import openai
 from dotenv import load_dotenv
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import Runnable
 from langchain_core.runnables.fallbacks import RunnableWithFallbacks
 from langchain_openai import ChatOpenAI
 
@@ -32,6 +34,7 @@ load_dotenv()
 DEFAULT_TEMPERATURE = 0.9
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_API_KEY_ENV = "LLM_KEY"
+DEFAULT_FAILOVER_COOLDOWN = 60.0
 
 _URL_HINT = (
     "Check that the URL is the provider's OpenAI-compatible base URL "
@@ -120,35 +123,100 @@ class FallbackSpec(NamedTuple):
     api_key: str
 
 
-class _ProviderLogger(BaseCallbackHandler):
-    """Logs provider failures and backup usage for one client.
+# Process-wide provider cooldowns: (url, model) -> clock time the cooldown ends.
+# Shared by every client and every run in this Python process (all API-server
+# requests; one CLI run), in memory only, so a restart clears it.
+_cooldown_until: dict[tuple[str, str], float] = {}
+_clock = time.monotonic
+
+
+def reset_provider_cooldowns() -> None:
+    """Forget every provider cooldown (tests; or to retry the primary at once)."""
+    _cooldown_until.clear()
+
+
+class _ProviderMonitor(BaseCallbackHandler):
+    """Logs provider failures and backup usage for one client, and starts the
+    provider's cooldown when it fails.
 
     ``RunnableWithFallbacks`` re-raises the *primary's* error once every
     provider has failed, and says nothing when a backup succeeds, so this is
     the only record of which provider served or failed a call. Never logs keys.
+
+    A failure that hands the call over puts the provider in cooldown for
+    ``cooldown_seconds`` (0 = never), during which ``FailoverChain`` skips it.
+    A 400 does not: it is usually about the request, not the provider. A
+    success ends the cooldown early.
     """
 
-    run_inline = True  # log_event is cheap; skip the executor hop in async runs
+    run_inline = True  # cheap and synchronous; skip the executor hop in async runs
 
-    def __init__(self, label: str, model: str, url: str) -> None:
+    def __init__(self, label: str, model: str, url: str, cooldown_seconds: float = 0.0) -> None:
         self.label = label
         self.model = model
         self.url = url
+        self.cooldown_seconds = cooldown_seconds
+        self.key = (url, model)
+
+    def cooling_down(self) -> bool:
+        return _cooldown_until.get(self.key, 0.0) > _clock()
 
     def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
         if self.label != "primary":
             log_event("llm_fallback_used", provider=self.label, model=self.model, url=self.url)
 
+    def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        _cooldown_until.pop(self.key, None)
+
     def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
-        if isinstance(error, FAILOVER_ERRORS):
+        if not isinstance(error, FAILOVER_ERRORS):
+            return
+        log_event(
+            "llm_provider_error",
+            provider=self.label,
+            model=self.model,
+            url=self.url,
+            error_type=type(error).__name__,
+            error=str(error)[:300],
+        )
+        if self.cooldown_seconds > 0 and not isinstance(error, openai.BadRequestError):
+            _cooldown_until[self.key] = _clock() + self.cooldown_seconds
             log_event(
-                "llm_provider_error",
+                "llm_provider_cooldown",
                 provider=self.label,
                 model=self.model,
                 url=self.url,
-                error_type=type(error).__name__,
-                error=str(error)[:300],
+                seconds=self.cooldown_seconds,
             )
+
+
+def _monitor_of(runnable: Runnable) -> Optional[_ProviderMonitor]:
+    """The ``_ProviderMonitor`` attached to a provider client, looking through
+    the ``RunnableBinding`` that ``bind_tools`` wraps it in."""
+    client = getattr(runnable, "bound", runnable)
+    callbacks = getattr(client, "callbacks", None)
+    handlers = getattr(callbacks, "handlers", callbacks) or ()
+    return next((h for h in handlers if isinstance(h, _ProviderMonitor)), None)
+
+
+class FailoverChain(RunnableWithFallbacks):
+    """``RunnableWithFallbacks`` that skips providers in cooldown.
+
+    Every call still walks the chain in order, but a provider whose cooldown is
+    running is passed over without a request. The last provider is never
+    skipped, so there is always one to try. Overriding ``runnables`` covers
+    invoke, ainvoke, stream and astream, and ``bind_tools`` keeps this class
+    (``RunnableWithFallbacks.__getattr__`` rebuilds via ``self.__class__``).
+    """
+
+    @property
+    def runnables(self) -> Iterator[Runnable]:
+        *skippable, last = (self.runnable, *self.fallbacks)
+        for runnable in skippable:
+            monitor = _monitor_of(runnable)
+            if monitor is None or not monitor.cooling_down():
+                yield runnable
+        yield last
 
 
 def _env_number(name: str, cast: Callable[[str], Any]) -> Any:
@@ -221,6 +289,7 @@ def _build_client(
     max_tokens: int,
     streaming: bool,
     label: str,
+    cooldown_seconds: float = 0.0,
 ) -> ChatOpenAI:
     return _CheckedChatOpenAI(
         model=model,
@@ -229,21 +298,29 @@ def _build_client(
         temperature=temperature,
         max_tokens=max_tokens,
         streaming=streaming,
-        callbacks=[_ProviderLogger(label, model, url)],
+        callbacks=[_ProviderMonitor(label, model, url, cooldown_seconds)],
         **_client_kwargs(),
     )
 
 
-def _with_fallbacks(
-    primary: BaseChatModel, backups: Sequence[BaseChatModel]
-) -> RunnableWithFallbacks:
+def _with_fallbacks(primary: BaseChatModel, backups: Sequence[BaseChatModel]) -> FailoverChain:
     """Chain ``backups`` behind ``primary``, failing over only on ``FAILOVER_ERRORS``.
 
     The result forwards plain attributes (``.model_name``, ``.temperature``) to
     the primary, and methods returning a Runnable (``.bind_tools``, as called
     by ``create_react_agent``) to the primary *and* every backup.
     """
-    return primary.with_fallbacks(backups, exceptions_to_handle=FAILOVER_ERRORS)
+    return FailoverChain(
+        runnable=primary, fallbacks=list(backups), exceptions_to_handle=FAILOVER_ERRORS
+    )
+
+
+def _failover_cooldown() -> float:
+    """``LLM_FAILOVER_COOLDOWN`` seconds (default 60; 0 or less disables)."""
+    seconds = _env_number("LLM_FAILOVER_COOLDOWN", float)
+    if seconds is None:
+        return DEFAULT_FAILOVER_COOLDOWN
+    return max(seconds, 0.0)
 
 
 @lru_cache(maxsize=None)
@@ -254,7 +331,7 @@ def create_llm(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     streaming: Optional[bool] = False
-) -> BaseChatModel | RunnableWithFallbacks:
+) -> BaseChatModel | FailoverChain:
     """Build (and cache) the chat client for an OpenAI-compatible endpoint.
 
     model/url fall back to LLM_MODEL/LLM_URL from the environment. api_key_env
@@ -265,9 +342,10 @@ def create_llm(
     one client.
 
     With ``LLM_FALLBACK_<n>_*`` backups configured, the primary is wrapped in
-    a ``RunnableWithFallbacks``. Each backup reuses this call's temperature,
+    a ``FailoverChain``. Each backup reuses this call's temperature,
     max_tokens and streaming; the per-call model/url/api_key_env only change
-    the primary.
+    the primary. A provider that fails is skipped process-wide for
+    ``LLM_FAILOVER_COOLDOWN`` seconds.
     """
     model = model or os.getenv("LLM_MODEL")
     url = url or os.getenv("LLM_URL")
@@ -284,15 +362,25 @@ def create_llm(
     temperature = DEFAULT_TEMPERATURE if temperature is None else temperature
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
 
-    primary = _build_client(model, url, api_key, temperature, max_tokens, streaming, "primary")
     specs = _fallback_specs()
+    # A lone client has nothing to skip to, so it never goes into cooldown.
+    cooldown = _failover_cooldown() if specs else 0.0
+
+    primary = _build_client(
+        model, url, api_key, temperature, max_tokens, streaming, "primary", cooldown
+    )
     if not specs:
         return primary
 
     backups = [
         _build_client(spec.model, spec.url, spec.api_key, temperature, max_tokens, streaming,
-                      f"fallback_{spec.index}")
+                      f"fallback_{spec.index}", cooldown)
         for spec in specs
     ]
-    log_event("llm_client_built", primary=model, fallbacks=[spec.model for spec in specs])
+    log_event(
+        "llm_client_built",
+        primary=model,
+        fallbacks=[spec.model for spec in specs],
+        cooldown_seconds=cooldown,
+    )
     return _with_fallbacks(primary, backups)
