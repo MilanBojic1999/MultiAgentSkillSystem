@@ -28,6 +28,22 @@ sys.path.insert(0, str(REPO_ROOT))  # redundant after `pip install -e .`, harmle
 
 import pytest  # noqa: E402
 
+_CLIENT_TUNING_VARS = frozenset({"LLM_TIMEOUT", "LLM_MAX_RETRIES"})
+
+
+@pytest.fixture(autouse=True)
+def _no_backup_llm_env(monkeypatch):
+    """Keep a developer's real backup-provider settings out of every test.
+
+    ``load_dotenv`` runs when ``llm_factory`` is imported, so ``LLM_FALLBACK_*``
+    from a real ``.env`` would otherwise reach ``create_llm`` and an accidental
+    call to the port-9 dummy above would fail over to a real, paid provider.
+    Tests that need backups set them with ``monkeypatch.setenv``.
+    """
+    for name in list(os.environ):
+        if name.startswith("LLM_FALLBACK_") or name in _CLIENT_TUNING_VARS:
+            monkeypatch.delenv(name)
+
 
 @pytest.fixture()
 def fresh_llm_cache():

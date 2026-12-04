@@ -159,6 +159,31 @@ LANGSMITH_PROJECT="YourProjectName"
 
 > **Supported backends**: The system uses OpenAI-compatible chat completions. Any service exposing a `/v1/chat/completions` endpoint works — DeepSeek, OpenAI, vLLM, Ollama, LM Studio, Groq, etc.
 
+#### Backup LLM providers (optional)
+
+List backup providers as numbered variables. When the primary fails with an API error, the call goes to backup 1, then backup 2, and so on:
+
+```bash
+LLM_FALLBACK_1_URL=https://openrouter.ai/api/v1
+LLM_FALLBACK_1_MODEL=deepseek/deepseek-chat
+LLM_FALLBACK_1_KEY=sk-or-...            # optional; vLLM / Ollama need none
+
+LLM_FALLBACK_2_URL=https://api.openai.com/v1
+LLM_FALLBACK_2_MODEL=gpt-4.1-mini
+LLM_FALLBACK_2_KEY=sk-...
+
+# Recommended with backups: bound how long a failing primary can hold a call
+LLM_TIMEOUT=120
+LLM_MAX_RETRIES=1
+```
+
+- **What triggers a switch**: any API error from a provider, meaning a connection failure, a timeout, a 429, a 5xx, or a 4xx such as 402 (out of balance) or 401 (bad key). Other errors are not provider failures and propagate as before, for example the tool-budget guard or a bug in a tool.
+- **Order**: backups are tried in numeric order. Gaps in the numbering are fine. To park a backup, comment out its `_URL` and `_MODEL`.
+- **Per call**: every call tries the primary first, and there is no sticky switch-over. While the primary is down, each call waits up to `LLM_TIMEOUT × (LLM_MAX_RETRIES + 1)` before it moves on.
+- **Settings**: a backup reuses the calling agent's `temperature`, `max_tokens` and streaming mode. An agent's `llm` block (`model`/`url`/`api_key_env`) only replaces the primary, and the same backups apply to every agent.
+- **Compatibility**: backups must be OpenAI-compatible. Tool calling has to work on them for the agents that use tools. DeepSeek's `reasoning_content` streaming patch applies to every provider.
+- **Logs**: `llm_client_built` lists the chain. `llm_provider_error` records which provider failed and why. `llm_fallback_used` records which backup took the call. If the writer was already streaming when it switched, the stream sends `<answer_restart>` and starts the answer again.
+
 ### 4. Run
 
 **Option A — CLI (direct execution):**
@@ -757,6 +782,9 @@ The API uses Pydantic models for request/response validation and includes CORS m
 | `LLM_URL` | OpenAI-compatible API base URL | `https://api.deepseek.com` |
 | `LLM_MODEL` | Model name to use | `deepseek-v4-flash` |
 | `LLM_KEY` | API key for the LLM service | (required) |
+| `LLM_FALLBACK_<n>_URL` / `_MODEL` / `_KEY` | Backup OpenAI-compatible providers, tried in order of `<n>` when the primary fails with an API error (`_KEY` optional) | (none) |
+| `LLM_TIMEOUT` | Per-request timeout in seconds, applied to every provider | (SDK default) |
+| `LLM_MAX_RETRIES` | SDK retries per provider before a backup is tried | (SDK default) |
 | `CONFIG_PATH` | Path to the unified agent config JSON | `agents/agent_config.json` |
 | `YOTTA_API_KEY` | Bearer token for the yotta answer engine (`Bearer ` prefix optional) | (required for yotta) |
 | `YOTTA_API_URL` | Yotta answer-engine endpoint | `http://216.151.16.11:5155/api/question/answer-engine` |

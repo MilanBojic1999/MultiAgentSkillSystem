@@ -30,7 +30,12 @@ and `api_server.py` (FastAPI: `/graphs`, `/run`, `/run-async`,
 definitions live in `agents/agent_config.json`, loaded
 and validated by `config_loader.py`. Env config comes from `.env` (template:
 `.env.example`): `LLM_URL`, `LLM_MODEL`, `LLM_KEY`, `CONFIG_PATH`,
-`ORCHESTRATOR_TEMPERATURE`.
+`ORCHESTRATOR_TEMPERATURE`. Optional backup providers are declared as
+`LLM_FALLBACK_<n>_URL`/`_MODEL`/`_KEY`. With them set, `create_llm` returns a
+`RunnableWithFallbacks` instead of a bare `ChatOpenAI`, which fails over only
+on `llm_factory.FAILOVER_ERRORS`. `LLM_TIMEOUT` and `LLM_MAX_RETRIES` tune
+every client. `tests/conftest.py` scrubs all of these from the test
+environment.
 
 ## Conventions
 

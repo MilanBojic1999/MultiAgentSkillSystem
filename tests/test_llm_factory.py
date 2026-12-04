@@ -1,4 +1,5 @@
-"""llm_factory.create_llm — env fallbacks, caching, defaults, missing-var errors.
+"""llm_factory.create_llm — env fallbacks, caching, defaults, missing-var errors,
+and the LLM_FALLBACK_<n>_* backup-provider chain.
 
 Constructing ChatOpenAI is offline-safe (no connection is opened), so these run
 without a network. ``fresh_llm_cache`` clears the lru_cache around each test.
@@ -48,3 +49,130 @@ def test_explicit_zero_temperature_is_respected(fresh_llm_cache):
     from llm_factory import create_llm
 
     assert create_llm(temperature=0.0).temperature == 0.0
+
+
+# --- backup providers (LLM_FALLBACK_<n>_*) --------------------------------
+
+
+def _set_backup(monkeypatch, index, url, model, key=None):
+    monkeypatch.setenv(f"LLM_FALLBACK_{index}_URL", url)
+    monkeypatch.setenv(f"LLM_FALLBACK_{index}_MODEL", model)
+    if key is not None:
+        monkeypatch.setenv(f"LLM_FALLBACK_{index}_KEY", key)
+
+
+def test_no_backups_returns_a_single_client(fresh_llm_cache):
+    # The zero-config path stays one ChatOpenAI client, with no chain around it,
+    # and keeps ChatOpenAI's run name in traces and astream_events.
+    from langchain_core.runnables.fallbacks import RunnableWithFallbacks
+    from langchain_openai import ChatOpenAI
+    from llm_factory import create_llm
+
+    client = create_llm()
+
+    assert isinstance(client, ChatOpenAI)
+    assert not isinstance(client, RunnableWithFallbacks)
+    assert client.get_name() == "ChatOpenAI"
+
+
+def test_backup_wraps_primary_and_inherits_call_settings(fresh_llm_cache, monkeypatch):
+    from langchain_core.runnables.fallbacks import RunnableWithFallbacks
+    from llm_factory import FAILOVER_ERRORS, create_llm
+
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model", "backup-key")
+    kwargs = dict(model="agent-model", temperature=0.2, max_tokens=512, streaming=True)
+
+    client = create_llm(**kwargs)
+
+    assert isinstance(client, RunnableWithFallbacks)
+    assert client.exceptions_to_handle == FAILOVER_ERRORS
+    # Plain attributes are forwarded to the primary.
+    assert client.model_name == "agent-model"
+    assert client.temperature == 0.2
+    (backup,) = client.fallbacks
+    assert backup.model_name == "backup-model"
+    assert backup.openai_api_base == "http://backup.invalid/v1"
+    assert (backup.temperature, backup.max_tokens, backup.streaming) == (0.2, 512, True)
+    assert create_llm(**kwargs) is client
+
+
+def test_backups_are_ordered_by_number_not_by_name(fresh_llm_cache, monkeypatch):
+    from llm_factory import create_llm
+
+    _set_backup(monkeypatch, 10, "http://ten.invalid/v1", "model-10")
+    _set_backup(monkeypatch, 2, "http://two.invalid/v1", "model-2")
+
+    assert [b.model_name for b in create_llm().fallbacks] == ["model-2", "model-10"]
+
+
+def test_incomplete_backup_raises_naming_the_missing_var(fresh_llm_cache, monkeypatch):
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_FALLBACK_1_URL", "http://backup.invalid/v1")
+    with pytest.raises(EnvironmentError, match="LLM_FALLBACK_1_MODEL"):
+        create_llm()
+
+
+def test_backup_with_only_a_key_is_ignored(fresh_llm_cache, monkeypatch):
+    # Commenting out URL and MODEL is how a backup is parked without deleting its key.
+    from langchain_core.runnables.fallbacks import RunnableWithFallbacks
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_FALLBACK_1_KEY", "parked-key")
+    assert not isinstance(create_llm(), RunnableWithFallbacks)
+
+
+def test_timeout_and_retries_reach_every_client(fresh_llm_cache, monkeypatch):
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_TIMEOUT", "45")
+    monkeypatch.setenv("LLM_MAX_RETRIES", "1")
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model")
+
+    client = create_llm()
+
+    for provider in (client.runnable, *client.fallbacks):
+        assert provider.request_timeout == 45.0
+        assert provider.max_retries == 1
+
+
+def test_unset_timeout_and_retries_keep_the_sdk_defaults(fresh_llm_cache):
+    from langchain_openai import ChatOpenAI
+    from llm_factory import create_llm
+
+    reference = ChatOpenAI(model="m", api_key="k", base_url="http://127.0.0.1:9/v1")
+    client = create_llm()
+
+    assert client.request_timeout == reference.request_timeout
+    assert client.max_retries == reference.max_retries
+
+
+def test_non_numeric_timeout_raises_naming_it(fresh_llm_cache, monkeypatch):
+    from llm_factory import create_llm
+
+    monkeypatch.setenv("LLM_TIMEOUT", "soon")
+    with pytest.raises(EnvironmentError, match="LLM_TIMEOUT"):
+        create_llm()
+
+
+def test_bind_tools_reaches_every_provider(fresh_llm_cache, monkeypatch):
+    # create_react_agent calls .bind_tools() on whatever create_llm returns; the
+    # backups must get the tools too, and the failover filter must survive.
+    from langchain_core.runnables.fallbacks import RunnableWithFallbacks
+    from langchain_core.tools import tool
+    from llm_factory import FAILOVER_ERRORS, create_llm
+
+    @tool
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return query
+
+    _set_backup(monkeypatch, 1, "http://backup.invalid/v1", "backup-model")
+
+    bound = create_llm().bind_tools([lookup])
+
+    assert isinstance(bound, RunnableWithFallbacks)
+    assert bound.exceptions_to_handle == FAILOVER_ERRORS
+    assert len(bound.fallbacks) == 1
+    for provider in (bound.runnable, *bound.fallbacks):
+        assert provider.kwargs["tools"][0]["function"]["name"] == "lookup"
